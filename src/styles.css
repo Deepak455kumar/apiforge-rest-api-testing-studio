@@ -388,7 +388,9 @@ select {
 .sensitive-choice p, .sensitive-choice label { display: flex; align-items: flex-start; gap: 7px; }
 .sensitive-choice svg { color: var(--amber); }
 .sensitive-choice input { margin-top: 3px; }
-.snippet { white-space: pre-wrap; overflow-wrap: anywhere; background: #111820; border: 1px solid #394555; border-radius: 6px; padding: 11px; font: .86rem/1.5 var(--mono); }
+.snippet { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 40vh; background: #111820; border: 1px solid #394555; border-radius: 6px; padding: 11px; font: .86rem/1.5 var(--mono); }
+.disclosure-choice, .dialog-form > .disclosure-choice { display: flex; align-items: flex-start; gap: 8px; margin-block: 4px; font-size: .9rem; }
+.disclosure-choice input { margin-top: 2px; flex-shrink: 0; }
 .toast-region { position: fixed; z-index: 15; right: 12px; bottom: 12px; width: min(calc(100% - 24px), 380px); pointer-events: none; }
 .toast { display: flex; align-items: center; gap: 8px; padding: 8px; border: 1px solid #3a6550; border-radius: 8px; background: #172b23; color: #e3f5ea; box-shadow: 0 10px 30px #0007; pointer-events: auto; }
 .toast > svg { color: #58e983; }

@@ -112,7 +112,7 @@ export default function App() {
     setRequest(current => ({ ...current, ...patch }))
   }
 
-  async function send(urlInput) {
+  function send(urlInput) {
     if (runRef.current) return
     const snapshot = urlInput === null ? request : editUrl(request, urlInput)
     let prepared
@@ -122,6 +122,17 @@ export default function App() {
       setError(cause.message)
       return
     }
+    setError('')
+    if (prepared.requiresHttpConfirmation) {
+      openAction('insecure-http', { request: snapshot, prepared, origin: new URL(prepared.url).origin })
+      return
+    }
+    void transmit(snapshot, prepared)
+  }
+
+  async function transmit(snapshot, prepared) {
+    if (runRef.current) return
+    const settingsAtSend = dataRef.current.settings
     const controller = new AbortController()
     runRef.current = controller
     setError('')
@@ -129,14 +140,18 @@ export default function App() {
     setResult(null)
     const requestNumber = ++sequence.current
     const timestamp = new Date().toISOString()
-    const response = await executeRequest(prepared, { controller, timeout: dataRef.current.settings.timeout * 1000 })
+    const response = await executeRequest(prepared, { controller, timeout: settingsAtSend.timeout * 1000 })
     if (response.status !== undefined) {
       const measurement = { sequence: requestNumber, timestamp, method: snapshot.method, duration: response.duration, status: response.status, outcome: response.outcome }
       setMeasurements(rows => [...rows, measurement].slice(-10))
     }
-    if (dataRef.current.settings.historyEnabled) {
-      const entry = makeHistoryEntry(snapshot, response, timestamp)
-      commit(state => state.settings.historyEnabled ? { ...state, history: recordHistory(state.history, entry) } : state)
+    if (settingsAtSend.historyEnabled && dataRef.current.settings.historyEnabled) {
+      commit(state => {
+        if (!state.settings.historyEnabled) return state
+        const keepEndpoint = settingsAtSend.historyEndpointEnabled && state.settings.historyEndpointEnabled
+        const entry = makeHistoryEntry(snapshot, response, timestamp, keepEndpoint)
+        return { ...state, history: recordHistory(state.history, entry) }
+      })
         .catch(() => notify('Could not record this request in history.', true))
     }
     if (runRef.current !== controller) return
@@ -166,20 +181,17 @@ export default function App() {
     }
     setAction({
       ...payload, type, key: makeId(),
-      sensitive: payload.sensitive ?? (payload.request && hasSensitiveValues(payload.request)) ??
-        (payload.collection && type === 'export' && payload.collection.requests.some(hasSensitiveValues)),
+      sensitive: payload.sensitive ?? (['save', 'duplicate'].includes(type) && hasSensitiveValues(payload.request)),
     })
   }
 
   function showCode(language) {
     try {
-      const safe = redactRequest(request)
-      const { url, options } = prepareRequest(safe)
-      const headers = [...options.headers]
+      const url = validateUrl(effectiveUrl(request)).origin + '/'
       const text = language === 'curl'
-        ? ['curl --request ' + options.method, ...headers.map(([key, value]) => '--header ' + shellQuote(key + ': ' + value)), shellQuote(url)].join(' \\\n  ')
+        ? 'curl --request ' + request.method + ' ' + shellQuote(url)
         : 'const response = await fetch(' + JSON.stringify(url) + ', ' + JSON.stringify({
-          method: options.method, headers: Object.fromEntries(headers), credentials: options.credentials,
+          method: request.method, credentials: 'omit', redirect: 'manual', referrerPolicy: 'no-referrer',
         }, null, 2) + ');\nconst body = await response.text();'
       openAction('code', { text })
     } catch (cause) {
@@ -189,8 +201,9 @@ export default function App() {
 
   function share() {
     try {
-      const url = validateUrl(effectiveUrl(redactRequest(request)))
-      openAction('share', { text: url.href })
+      const url = validateUrl(effectiveUrl(request))
+      url.hash = ''
+      openAction('share', { text: url.origin + '/', fullUrl: url.href })
     } catch (cause) {
       notify(cause.message, true)
     }
@@ -198,18 +211,22 @@ export default function App() {
 
   function exportResponse(format) {
     if (format === 'csv') {
-      downloadFile('apiforge-performance.csv', performanceCsv(measurements), 'text/csv;charset=utf-8')
-      notify('Performance CSV downloaded.')
+      openAction('performance-export', { text: performanceCsv(measurements) })
       return
     }
     if (!bodyExportable(result)) return
-    openAction('response-export', { result, format })
+    openAction('response-export', { text: format === 'json' ? responseText(result) : result.text, format })
   }
 
   async function submitAction({ name, target, includeValues, file }) {
-    const { type, collection, request: saved, result: exportResult, format } = action
+    const { type, collection, request: saved, text, format } = action
     const retained = input => includeValues ? input : redactRequest(input)
     let message
+    if (type === 'insecure-http') {
+      setAction(null)
+      void transmit(saved, action.prepared)
+      return
+    }
     if (type === 'import') {
       if (file.size > 5_000_000) throw new Error('Choose a collection JSON file under 5 MB.')
       const imported = importCollection(await file.text())
@@ -270,13 +287,17 @@ export default function App() {
       await commit(state => ({ ...state, collections: [...state.collections, item] }))
       message = 'Collection imported.'
     } else if (type === 'export') {
-      downloadFile(filename(collection.name) + '.apiforge.json', collectionExport(collection, includeValues), 'application/json')
+      downloadFile((includeValues ? filename(collection.name) : 'shared-collection') + '.apiforge.json', collectionExport(collection, includeValues), 'application/json')
       message = 'Collection exported.'
     } else if (type === 'response-export') {
+      if (!includeValues) return
       const isJson = format === 'json'
-      downloadFile('apiforge-response.' + (isJson ? 'json' : 'txt'), isJson ? responseText(exportResult) : exportResult.text,
+      downloadFile('apiforge-response.' + (isJson ? 'json' : 'txt'), text,
         isJson ? 'application/json' : 'text/plain;charset=utf-8')
       message = 'Response downloaded.'
+    } else if (type === 'performance-export') {
+      downloadFile('apiforge-performance.csv', text, 'text/csv;charset=utf-8')
+      message = 'Performance CSV downloaded.'
     }
     setAction(null)
     if (message) notify(message)

@@ -24,11 +24,13 @@ Open the local URL printed by Vite. The Workspace opens on a JSONPlaceholder exa
 
 ## Browser behavior and privacy
 
-Fetch sends requests to the entered HTTP or HTTPS destination. The API controls whether cross-origin requests and response headers are available. The browser also controls certain request headers, filters Set-Cookie, and may block insecure HTTP from an HTTPS page. APIForge omits ambient browser credentials. A Fetch rejection may reflect CORS, connectivity, TLS, or browser restrictions.
+Fetch sends requests to the entered HTTP or HTTPS destination and stops at redirects. If Fetch exposes only an opaque redirect, APIForge can report the stop while the destination stays hidden. Remote HTTP requests with a path, query, header, or body require confirmation because HTTP traffic can be intercepted or modified. Loopback development endpoints retain the normal send flow. Browser CORS, mixed-content, and header restrictions still apply. APIForge omits ambient browser credentials.
 
-IndexedDB stores collections, settings, and up to 100 history metadata entries per browser origin. Credentials, request bodies, and likely sensitive values are omitted from history. Saving, importing, duplicating, or exporting data with a body or potentially sensitive fields requires opting in to retain those values. Secret detection uses heuristics. Browser storage is unsuitable as a credential vault. Use a trusted device for private APIs.
+IndexedDB stores collections, settings, and up to 100 history entries per browser origin. History records method, timestamp, status, duration, and outcome by default. Full endpoints are optional in Settings. Reopening a summary with an omitted endpoint starts a draft with a blank URL. Legacy history upgrades to summaries and preserves saved collections. Local collection saves still use heuristic redaction, so review saved values and use a trusted device.
 
-Response time is client-observed elapsed time through body reading. Body size counts decoded bytes available to JavaScript. Monitoring is manual while the page is open. Refreshing ends the current measurement session.
+Share previews show the origin by default. The path and query values require opt-in. Collection JSON previews use generic names, methods, and body formats by default. To preserve the full saved collection in a download, opt in to including saved values and inspect the preview before publishing. Response and performance downloads also show previews.
+
+Response time is measured through body reading. APIForge streams at most 2 MiB of decoded response body into its buffer. When the limit is exceeded, the inspector reports a lower bound for the bytes it observed, omits the body, and skips body assertions and downloads. Monitoring remains manual while the page is open.
 
 ## Stack and verification
 

@@ -1,6 +1,6 @@
 import { ASSERTIONS, BODY_MODES, METHODS, blankRequest, effectiveUrl, makeId, makeRow } from './request.js'
 
-export const DEFAULT_SETTINGS = { historyEnabled: true, timeout: 15 }
+export const DEFAULT_SETTINGS = { historyEnabled: true, historyEndpointEnabled: false, timeout: 15 }
 export const HISTORY_LIMIT = 100
 const DB_NAME = 'apiforge'
 const secretName = /auth|token|secret|pass(?:word|phrase|wd)?|api[-_. ]?key|private[-_. ]?key|cookie|credential|session|signature|(^|[-_.])(?:key|sig|jwt|sid|code|pin|otp)(?:$|[-_.])/i
@@ -10,7 +10,7 @@ const sanitizeRows = (rows, risky) => rows.map(row => risky(row) ? { ...row, val
 const riskyParameter = row => Boolean((row.value || row.description) && (secretName.test(row.key) || secretValue.test(row.value + ' ' + row.description)))
 export const riskyHeader = row => Boolean((row.value || row.description) && (!commonlySafeHeaders.has(row.key.toLowerCase()) || secretValue.test(row.value + ' ' + row.description)))
 
-function cleanUrl(input, history = false) {
+function cleanUrl(input) {
   try {
     const url = new URL(input)
     if (!['http:', 'https:'].includes(url.protocol)) return ''
@@ -38,7 +38,7 @@ function cleanUrl(input, history = false) {
         changed = true
       }
     }
-    return changed || history ? url.href : input
+    return changed ? url.href : input
   } catch {
     return ''
   }
@@ -63,16 +63,23 @@ export function hasSensitiveValues(request) {
     || request.assertions.some((rule, index) => rule.expected !== safe.assertions[index].expected)
 }
 
-export function makeHistoryEntry(request, result, timestamp = new Date().toISOString()) {
-  return {
+export function makeHistoryEntry(request, result, timestamp = new Date().toISOString(), keepEndpoint = false) {
+  const entry = {
     id: makeId(),
     method: request.method,
-    url: cleanUrl(effectiveUrl(request), true),
     timestamp,
     status: result.status ?? null,
     duration: result.duration,
     outcome: result.outcome,
   }
+  if (keepEndpoint) {
+    const url = new URL(effectiveUrl(request))
+    url.username = ''
+    url.password = ''
+    url.hash = ''
+    entry.url = url.href
+  }
+  return entry
 }
 
 export function recordHistory(history, entry) {
@@ -80,13 +87,27 @@ export function recordHistory(history, entry) {
 }
 
 export function reopenHistory(entry) {
-  return { ...blankRequest(), method: entry.method, url: entry.url, name: 'History Request' }
+  return { ...blankRequest(), method: entry.method, url: entry.url ?? '', name: 'History Request' }
+}
+
+function migrateWorkspace(state) {
+  if (state.historyPrivacyVersion === 1) return state
+  return {
+    ...state,
+    historyPrivacyVersion: 1,
+    settings: { ...DEFAULT_SETTINGS, ...state.settings, historyEndpointEnabled: false },
+    history: state.history.map(({ id, method, timestamp, status, duration, outcome }) => ({
+      id, method, timestamp, status, duration, outcome,
+    })),
+  }
 }
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
-    const opening = indexedDB.open(DB_NAME, 1)
-    opening.onupgradeneeded = () => opening.result.createObjectStore('workspace')
+    const opening = indexedDB.open(DB_NAME, 2)
+    opening.onupgradeneeded = event => {
+      if (event.oldVersion === 0) opening.result.createObjectStore('workspace')
+    }
     opening.onsuccess = () => { opening.result.onversionchange = () => opening.result.close(); resolve(opening.result) }
     opening.onerror = () => reject(opening.error)
     opening.onblocked = () => reject(new Error('Local storage is blocked by another tab.'))
@@ -105,7 +126,7 @@ export async function updateWorkspace(seed, change = value => value) {
       let error
       read.onsuccess = () => {
         try {
-          state = change(read.result ?? seed)
+          state = change(migrateWorkspace(read.result ?? seed))
           store.put(state, 'state')
         } catch (cause) {
           error = cause
@@ -123,7 +144,13 @@ export async function updateWorkspace(seed, change = value => value) {
 export const collectionExport = (collection, includeValues = false) => JSON.stringify({
   format: 'apiforge-collection',
   version: 1,
-  collection: { ...collection, requests: collection.requests.map(request => includeValues ? request : redactRequest(request)) },
+  collection: includeValues ? collection : {
+    name: 'Shared Collection',
+    requests: collection.requests.map((request, index) => ({
+      name: 'Request ' + (index + 1), method: request.method, url: '', params: [], headers: [],
+      body: '', bodyMode: request.bodyMode, assertions: [],
+    })),
+  },
 }, null, 2)
 
 const isObject = value => Boolean(value && typeof value === 'object' && !Array.isArray(value))

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   blankRequest, editUrl, effectiveUrl, evaluateAssertions, executeRequest, getPerformance,
-  makeRow, parseJson, prepareHeaders, prepareRequest, readResponse, validateUrl,
+  makeRow, MAX_RESPONSE_BYTES, parseJson, prepareHeaders, prepareRequest, readResponse, validateUrl,
 } from '../../src/lib/request'
 
 const base = { ...blankRequest(), url: 'https://example.test/resource' }
@@ -61,6 +61,17 @@ describe('request building', () => {
     const custom = prepareRequest({ ...base, method: 'POST', body: '{}', headers: [makeRow('Content-Type', 'application/problem+json')] })
     expect(custom.options.headers.get('content-type')).toBe('application/problem+json')
   })
+
+  it('requires confirmation for remote HTTP request data and allows ordinary HTTPS and loopback requests', () => {
+    const payload = { ...base, method: 'POST', body: '{}', headers: [makeRow('X-Demo', 'fixture')] }
+    for (const url of ['https://example.test/resource', 'http://localhost/resource', 'http://127.0.0.1/resource', 'http://[::1]/resource']) {
+      expect(prepareRequest({ ...payload, url }).requiresHttpConfirmation).toBe(false)
+    }
+    expect(prepareRequest({ ...base, url: 'http://example.test/' }).requiresHttpConfirmation).toBe(false)
+    expect(prepareRequest({ ...base, url: 'http://example.test/?filter=fixture' }).requiresHttpConfirmation).toBe(true)
+    expect(prepareRequest({ ...base, url: 'http://localhost.example.test/path' }).requiresHttpConfirmation).toBe(true)
+    expect(prepareRequest({ ...payload, url: 'http://example.test/' }).requiresHttpConfirmation).toBe(true)
+  })
 })
 
 describe('Fetch lifecycle and response processing', () => {
@@ -79,6 +90,44 @@ describe('Fetch lifecycle and response processing', () => {
     expect(failed.outcome).toBe('network-error')
     expect(failed.message).not.toContain('sensitive transport failure')
     expect(failed).not.toHaveProperty('status')
+  })
+
+  it.each([
+    { type: 'opaqueredirect', status: 0 },
+    Response.redirect('https://destination.example.test/', 307),
+  ])('handles a redirect without reusing the request for another destination', async redirectResponse => {
+    const draft = { ...base, method: 'POST', body: '{}', headers: [makeRow('Authorization', 'Bearer fixture')] }
+    const fetcher = vi.fn(async () => redirectResponse)
+    const stopped = await executeRequest(prepareRequest(draft), { controller: new AbortController(), timeout: 1000, fetcher })
+    expect(stopped).toMatchObject({ outcome: 'redirect-blocked', message: expect.stringMatching(/may hide the destination/) })
+    expect(stopped).not.toHaveProperty('status')
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(base.url, expect.objectContaining({ redirect: 'manual', body: '{}' }))
+  })
+
+  it.each([undefined, '1', '900000000'])('enforces the streamed limit with content length %s', async contentLength => {
+    const cancel = vi.fn()
+    let chunks = 0
+    const body = new ReadableStream({
+      pull(controller) {
+        chunks += 1
+        controller.enqueue(new Uint8Array(MAX_RESPONSE_BYTES / 4))
+      },
+      cancel,
+    })
+    const headers = { 'content-type': 'application/json' }
+    if (contentLength) headers['content-length'] = contentLength
+    const result = await run(async () => new Response(body, { headers }))
+    expect(result).toMatchObject({ outcome: 'body-limit', status: 200, observedBytes: MAX_RESPONSE_BYTES * 1.25 })
+    expect(result).not.toHaveProperty('size')
+    expect(result).not.toHaveProperty('text')
+    expect(result).not.toHaveProperty('json')
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(chunks).toBeLessThanOrEqual(6)
+  })
+
+  it('parses a small stream even if the advertised content length is too large', async () => {
+    const response = new Response('{"ok":true}', { headers: { 'content-type': 'application/json', 'content-length': '900000000' } })
+    expect(await readResponse(response, 'GET')).toMatchObject({ kind: 'json', size: 11, json: { ok: true } })
   })
 
   const abortable = (_, { signal }) => new Promise((resolve, reject) => {
@@ -133,5 +182,11 @@ describe('assertions and metrics', () => {
   it('calculates averages and bounds from measured data, including zero', () => {
     expect(getPerformance([])).toBeNull()
     expect(getPerformance([{ duration: 0 }, { duration: 33 }, { duration: 3 }])).toEqual({ average: 12, min: 0, max: 33 })
+  })
+
+  it('skips body assertions when the stream limit was reached and still checks status', () => {
+    const result = { status: 200, outcome: 'body-limit', duration: 20, headers: [] }
+    expect(evaluateAssertions([rule('exists', 'data', ''), rule('equals', 'data', '1'), rule('status', '', '200')], result))
+      .toMatchObject([{ skipped: true }, { skipped: true }, { passed: true }])
   })
 })

@@ -146,6 +146,7 @@ export function CollectionsPage({ collections, act, load }) {
 const historyLabels = {
   success: 'HTTP response', 'http-error': 'HTTP error', 'network-error': 'Network or browser restriction',
   cancelled: 'Cancelled', timeout: 'Timed out',
+  'redirect-blocked': 'Redirect blocked', 'body-limit': 'Response limit reached', 'body-unavailable': 'Body unavailable',
 }
 
 export function HistoryPage({ history, enabled, act, load }) {
@@ -155,8 +156,8 @@ export function HistoryPage({ history, enabled, act, load }) {
     </PageHeading>
     {history.length ? <div className="history-list">
       {history.map(entry => <article className="history-row" key={entry.id}>
-        <button type="button" aria-label={'Reopen ' + entry.method + ' ' + entry.url} onClick={() => load(entry)} className="history-open">
-          <MethodBadge method={entry.method} /><span><strong>{entry.url}</strong><time dateTime={entry.timestamp}>{new Date(entry.timestamp).toLocaleString()}</time></span>
+        <button type="button" aria-label={'Reopen ' + entry.method + ' request'} onClick={() => load(entry)} className="history-open">
+          <MethodBadge method={entry.method} /><span><strong>{entry.url || 'Endpoint omitted'}</strong><time dateTime={entry.timestamp}>{new Date(entry.timestamp).toLocaleString()}</time></span>
         </button>
         <span className={'history-outcome ' + (entry.outcome === 'success' ? 'green-text' : 'error-text')}>{entry.status ? entry.status + ' · ' : ''}{historyLabels[entry.outcome]}</span>
         <span className="history-duration"><Clock3 aria-hidden="true" />{milliseconds(entry.duration)}</span>
@@ -200,8 +201,13 @@ export function SettingsPage({ settings, save, onExport, measurements }) {
             {[5, 10, 15, 30, 60].map(value => <option value={value} key={value}>{value} seconds</option>)}
           </select>
         </label>
-        <label className="settings-field"><span><strong>Save request history</strong><small>Keep up to 100 request summaries on this device.</small></span>
+        <label className="settings-field"><span><strong>Save request history</strong><small>Keep up to 100 request summaries on this device. Reopen a summary to start a new draft.</small></span>
           <input type="checkbox" checked={pending.historyEnabled ?? settings.historyEnabled} onChange={event => change('historyEnabled', event.target.checked)} />
+        </label>
+        <label className="settings-field"><span><strong>Keep full endpoints in new history entries</strong><small>URLs can contain private hosts, paths, or query values. Delete earlier entries to remove URLs already saved with this setting.</small></span>
+          <input type="checkbox" disabled={!(pending.historyEnabled ?? settings.historyEnabled)}
+            checked={pending.historyEndpointEnabled ?? settings.historyEndpointEnabled}
+            onChange={event => change('historyEndpointEnabled', event.target.checked)} />
         </label>
         <div className="settings-field"><span><strong>Session performance</strong><small>Compare requests executed while this page is open.</small></span>
           <Button icon={Download} disabled={!measurements.length} onClick={() => onExport('csv')}>Export CSV</Button>

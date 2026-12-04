@@ -10,10 +10,20 @@ import { Button, Dialog, Empty, IconButton, Menu, Tabs } from './ui'
 const outcomeLabels = {
   success: 'HTTP response', 'http-error': 'HTTP error', timeout: 'Timed out',
   cancelled: 'Cancelled', 'network-error': 'Network or browser restriction',
+  'redirect-blocked': 'Redirect blocked', 'body-limit': 'Response limit reached', 'body-unavailable': 'Body unavailable',
 }
 export const milliseconds = duration => Math.round(duration) + ' ms'
 const bodySize = bytes => bytes < 1024 ? bytes + ' B' : (bytes / 1024).toFixed(1) + ' KB'
-export const responseText = result => result.kind === 'json' ? JSON.stringify(result.json, null, 2) : result.text
+export function responseText(result) {
+  if (result.kind !== 'json' || result.text.length > 64 * 1024) return result.text
+  let depth = 0
+  for (const [token] of result.text.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]]/gs)) {
+    if (token === '[' || token === '{') depth += 1
+    if (token === ']' || token === '}') depth -= 1
+    if (depth > 32) return result.text
+  }
+  return JSON.stringify(result.json, null, 2)
+}
 const displayable = result => result && ['json', 'invalid-json', 'text'].includes(result.kind)
 
 function ResultRows({ rules, results }) {
@@ -22,11 +32,11 @@ function ResultRows({ rules, results }) {
   return <ul className="assertion-list">
     {items.map(item => {
       const Icon = item.passed === undefined ? Clock : item.passed ? Check : X
-      const status = item.passed === undefined ? 'pending' : item.passed ? 'pass' : 'fail'
-      return <li key={item.id} className={'assertion-row ' + status} title={item.detail}>
+      const status = item.skipped ? 'Skipped' : item.passed === undefined ? 'Pending' : item.passed ? 'Passed' : 'Failed'
+      return <li key={item.id} className={'assertion-row ' + (item.passed === undefined ? '' : item.passed ? 'pass' : 'fail')} title={item.detail}>
         <span className="result-icon"><Icon aria-hidden="true" /></span>
         <div><strong>{item.label}</strong>{item.detail && <small>{item.detail}</small>}</div>
-        <span className="result-badge">{status === 'pending' ? 'Pending' : item.passed ? 'Passed' : 'Failed'}</span>
+        <span className="result-badge">{status}</span>
       </li>
     })}
   </ul>
@@ -78,7 +88,7 @@ function PerformanceChart({ rows }) {
           {area && <polygon points={area} fill="url(#chart-fill)" />}
           {points.length > 1 && <polyline points={line} className="chart-line" />}
           {points.map(([cx, cy], index) => <circle key={visible[index].sequence} cx={cx} cy={cy} r={index === points.length - 1 ? 4.7 : 3.5}
-            className={visible[index].outcome === 'http-error' ? 'chart-dot chart-error' : 'chart-dot'}>
+            className={visible[index].outcome !== 'success' ? 'chart-dot chart-error' : 'chart-dot'}>
             <title>{'Request #' + visible[index].sequence + ' · ' + milliseconds(visible[index].duration) + ' · ' + outcomeLabels[visible[index].outcome]}</title>
           </circle>)}
         </svg>
@@ -97,6 +107,8 @@ export function Response({ result, busy, rules, measurements, onAddAssertion, on
   const [tab, setTab] = useState('body')
   const [expanded, setExpanded] = useState(false)
   const results = busy ? null : result?.results
+  const skipped = results?.filter(item => item.skipped).length ?? 0
+  const succeeded = result?.outcome === 'success'
   const tabs = [
     { id: 'body', label: 'Body' },
     { id: 'headers', label: 'Headers (' + (busy ? 0 : result?.headers?.length ?? 0) + ')' },
@@ -118,14 +130,15 @@ export function Response({ result, busy, rules, measurements, onAddAssertion, on
         </div>
       </div>
       <div className="response-metadata" aria-live="polite" aria-atomic="true">
-        <span className={'status-pill ' + (busy || !result ? 'idle' : result.ok ? 'success' : 'failure')}>
-          {busy ? <Timer aria-hidden="true" /> : result?.ok ? <Check aria-hidden="true" /> : result ? <CircleAlert aria-hidden="true" /> : <span className="idle-dot" />}
+        <span className={'status-pill ' + (busy || !result ? 'idle' : succeeded ? 'success' : 'failure')}>
+          {busy ? <Timer aria-hidden="true" /> : succeeded ? <Check aria-hidden="true" /> : result ? <CircleAlert aria-hidden="true" /> : <span className="idle-dot" />}
           {busy ? 'Sending…' : result?.status !== undefined ? [result.status, result.statusText].filter(Boolean).join(' ') : result ? outcomeLabels[result.outcome] : 'Ready'}
         </span>
         <span className="meta-item time" title="Client-observed elapsed time including response body reading"><Timer aria-hidden="true" />
           {busy || !result ? '— ms' : milliseconds(result.duration)}</span>
-        <span className="meta-item" title="Decoded response body size measured in bytes"><Layers3 aria-hidden="true" />
-          {busy || result?.size === undefined ? '— B' : bodySize(result.size)}</span>
+        <span className="meta-item" title={result?.observedBytes === undefined ? 'Decoded response body size measured in bytes' : 'Decoded bytes observed before stopping. Total size is unknown.'}>
+          <Layers3 aria-hidden="true" />
+          {busy ? '— B' : result?.observedBytes !== undefined ? '≥ ' + bodySize(result.observedBytes) : result?.size === undefined ? '— B' : bodySize(result.size)}</span>
       </div>
       <Tabs items={tabs} value={tab} onChange={setTab} label="Response details" prefix="response" />
       <div className="response-content" role="tabpanel" id="response-panel" aria-labelledby={'response-' + tab} tabIndex={0}>
@@ -140,7 +153,7 @@ export function Response({ result, busy, rules, measurements, onAddAssertion, on
     </section>
     <section className="surface assertion-panel" aria-labelledby="assertion-title">
       <header><h2 id="assertion-title" className="section-title"><FlaskConical aria-hidden="true" />Assertions
-        <span className={results?.length && results.every(item => item.passed) ? 'green-text' : ''}>{results ? '(' + results.filter(item => item.passed).length + ' / ' + results.length + ' Passed)' : '(' + rules.length + ' configured)'}</span>
+        <span className={results?.length && results.every(item => item.passed) ? 'green-text' : ''}>{results ? '(' + results.filter(item => item.passed).length + ' / ' + results.length + ' Passed' + (skipped ? ' · ' + skipped + ' skipped' : '') + ')' : '(' + rules.length + ' configured)'}</span>
       </h2><Button icon={Plus} onClick={onAddAssertion}>Add Assertion</Button></header>
       <ResultRows rules={rules} results={results} />
     </section>

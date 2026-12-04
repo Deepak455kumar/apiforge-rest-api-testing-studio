@@ -1,5 +1,7 @@
 export const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
 export const BODY_MODES = ['text', 'json', 'form']
+export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+const redirectStatuses = new Set([301, 302, 303, 307, 308])
 export const ASSERTIONS = {
   status: 'Status is',
   exists: 'Response has',
@@ -110,23 +112,67 @@ export function prepareRequest(request) {
   url.hash = ''
   if (!METHODS.includes(request.method)) throw new Error('Select a supported HTTP method.')
   const headers = prepareHeaders(request.headers)
-  const options = { method: request.method, headers, credentials: 'omit', mode: 'cors' }
+  const options = { method: request.method, headers, credentials: 'omit', mode: 'cors', redirect: 'manual', referrerPolicy: 'no-referrer' }
   if (allowsBody(request.method) && request.body !== '') {
     if (request.bodyMode === 'json') parseJson(request.body)
     options.body = request.body
     if (!headers.has('content-type')) headers.set('content-type', contentTypes[request.bodyMode])
   }
-  return { url: url.href, options }
+  const hostname = url.hostname.replace(/\.$/, '')
+  const loopback = hostname === 'localhost' || hostname.endsWith('.localhost')
+    || /^127(?:\.\d{1,3}){3}$/.test(hostname) || hostname === '[::1]'
+  const hasRequestData = url.pathname !== '/' || Boolean(url.search) || [...headers].length > 0 || Boolean(options.body)
+  return { url: url.href, options, requiresHttpConfirmation: url.protocol === 'http:' && !loopback && hasRequestData }
 }
 
-export async function readResponse(response, method) {
+async function readBoundedBody(body, signal) {
+  const reader = body.getReader()
+  const cancel = () => { void reader.cancel().catch(() => {}) }
+  let size = 0
+  let buffer = new Uint8Array()
+  signal?.addEventListener('abort', cancel, { once: true })
+  try {
+    while (true) {
+      signal?.throwIfAborted()
+      const { done, value } = await reader.read()
+      signal?.throwIfAborted()
+      if (done) return { bytes: buffer.subarray(0, size) }
+      const nextSize = size + value.byteLength
+      if (nextSize > MAX_RESPONSE_BYTES) {
+        cancel()
+        return { observedBytes: nextSize }
+      }
+      if (nextSize > buffer.byteLength) {
+        const expanded = new Uint8Array(Math.min(MAX_RESPONSE_BYTES, Math.max(nextSize, 8192, buffer.byteLength * 2)))
+        expanded.set(buffer)
+        buffer = expanded
+      }
+      buffer.set(value, size)
+      size = nextSize
+    }
+  } finally {
+    signal?.removeEventListener('abort', cancel)
+    reader.releaseLock()
+  }
+}
+
+export async function readResponse(response, method, signal) {
   const headers = [...response.headers.entries()]
   const contentType = response.headers.get('content-type') ?? ''
   const metadata = { status: response.status, statusText: response.statusText, ok: response.ok, headers }
-  if (method === 'HEAD' || [204, 205, 304].includes(response.status)) {
+  if (method === 'HEAD' || [204, 205, 304].includes(response.status) || response.body === null) {
     return { ...metadata, size: 0, text: '', kind: 'empty' }
   }
-  const bytes = await response.arrayBuffer()
+  if (!response.body?.getReader) {
+    return { ...metadata, kind: 'body-unavailable', message: 'This browser could not provide a response stream for a bounded read.' }
+  }
+  const { bytes, observedBytes } = await readBoundedBody(response.body, signal)
+  if (!bytes) {
+    return {
+      ...metadata, kind: 'body-limit', observedBytes,
+      message: 'The response exceeded 2 MiB. Reading stopped and the incomplete body was discarded.',
+    }
+  }
   const size = bytes.byteLength
   if (!size) return { ...metadata, size, text: '', kind: 'empty' }
   const type = contentType.split(';')[0].trim().toLowerCase()
@@ -159,9 +205,16 @@ export async function executeRequest(prepared, { controller, timeout, fetcher = 
   }, timeout)
   try {
     const response = await fetcher(prepared.url, { ...prepared.options, signal: controller.signal })
-    const result = await readResponse(response, prepared.options.method)
+    controller.signal.throwIfAborted()
+    if (response.type === 'opaqueredirect' || redirectStatuses.has(response.status)) {
+      return {
+        duration: now() - start, outcome: 'redirect-blocked',
+        message: 'APIForge stopped at a redirect to keep the request at the address you approved. The browser may hide the destination.',
+      }
+    }
+    const result = await readResponse(response, prepared.options.method, controller.signal)
     if (controller.signal.aborted) throw controller.signal.reason
-    return { ...result, duration: now() - start, outcome: result.ok ? 'success' : 'http-error' }
+    return { ...result, duration: now() - start, outcome: result.message ? result.kind : result.ok ? 'success' : 'http-error' }
   } catch {
     const details = timedOut
       ? { outcome: 'timeout', message: 'The request reached its timeout. You can change the limit in Settings.' }
@@ -203,6 +256,9 @@ export function assertionLabel(rule) {
 
 export function evaluateAssertions(rules, response) {
   return rules.map(rule => {
+    if ((response.outcome === 'body-limit' || response.outcome === 'body-unavailable') && ['exists', 'equals'].includes(rule.type)) {
+      return { id: rule.id, label: assertionLabel(rule), skipped: true, detail: 'The full response body is unavailable.' }
+    }
     let passed = false
     let detail = 'No HTTP response was available.'
     if (response.status !== undefined) {

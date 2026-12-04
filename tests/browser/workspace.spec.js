@@ -4,6 +4,9 @@ import { expect, test } from '@playwright/test'
 
 let api
 let base
+let redirectTarget
+let redirectHits = 0
+let originalHits = 0
 const example = {
   id: 1, name: 'Leanne Graham', username: 'Bret',
   address: { street: 'Kulas Light', city: 'Gwenborough', zipcode: '92998-3874' },
@@ -11,11 +14,16 @@ const example = {
 }
 
 test.beforeAll(async () => {
+  redirectTarget = createServer((request, response) => {
+    redirectHits += 1
+    response.writeHead(204, { 'access-control-allow-origin': '*' }).end()
+  })
+  await new Promise(resolve => redirectTarget.listen(0, '127.0.0.1', resolve))
   api = createServer(async (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1')
     const headers = {
       'access-control-allow-origin': '*',
-      'access-control-allow-headers': 'accept, content-type, x-project',
+      'access-control-allow-headers': 'accept, authorization, content-type, x-project',
       'access-control-allow-methods': 'GET, POST, OPTIONS',
       'access-control-expose-headers': 'x-apiforge-demo',
       'x-apiforge-demo': 'controlled test endpoint',
@@ -23,6 +31,21 @@ test.beforeAll(async () => {
       'set-cookie': 'fixture=example; HttpOnly',
     }
     if (request.method === 'OPTIONS') return response.writeHead(204, headers).end()
+    if (url.pathname === '/redirect-response') {
+      originalHits += 1
+      return response.writeHead(307, { ...headers, location: 'http://127.0.0.1:' + redirectTarget.address().port + '/' }).end()
+    }
+    if (url.pathname === '/large-response') {
+      response.writeHead(200, { ...headers, 'content-type': 'application/json' })
+      const chunk = Buffer.alloc(64 * 1024, 32)
+      let sent = 0
+      const timer = setInterval(() => {
+        if (sent++ < 36) response.write(chunk)
+        else { clearInterval(timer); response.end() }
+      }, 5)
+      response.on('close', () => clearInterval(timer))
+      return
+    }
     if (url.pathname === '/slow') {
       const timer = setTimeout(() => response.writeHead(200, headers).end('Slow result'), 5000)
       response.on('close', () => clearTimeout(timer))
@@ -43,8 +66,11 @@ test.beforeAll(async () => {
 })
 
 test.afterAll(async () => {
-  api?.closeAllConnections()
-  if (api) await new Promise(resolve => api.close(resolve))
+  for (const server of [api, redirectTarget]) {
+    if (!server) continue
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+  }
 })
 
 const go = (page, name) => page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name }).click()
@@ -53,6 +79,7 @@ const send = page => page.getByRole('button', { name: 'Send Request' }).click()
 const response = page => page.getByRole('complementary', { name: 'Response inspector' })
 const dialog = page => page.getByRole('dialog')
 const sidebar = page => page.getByRole('complementary', { name: 'Saved collections' })
+const preview = page => dialog(page).locator('[aria-label="Export preview"]')
 
 test('GET synchronizes duplicate parameters and shows status, data, assertions, metrics, and exports', async ({ page }) => {
   await page.goto('/')
@@ -73,14 +100,21 @@ test('GET synchronizes duplicate parameters and shows status, data, assertions, 
   await response(page).getByRole('tab', { name: /^Test Results/ }).click()
   await expect(response(page).getByText('Received HTTP 200.').first()).toBeVisible()
   await response(page).getByRole('button', { name: 'Download data' }).click()
-  const csvPromise = page.waitForEvent('download')
   await page.getByRole('button', { name: 'Download performance CSV' }).click()
-  expect(await readFile(await (await csvPromise).path(), 'utf8')).toMatch(/sequence,timestamp,method,http_status,duration_ms,outcome[\r\n]+1,.*?,GET,200,\d+\.\d+,success/)
+  const csvText = await preview(page).textContent()
+  expect(csvText).toMatch(/sequence,timestamp,method,http_status,duration_ms,outcome[\r\n]+1,.*?,GET,200,\d+\.\d+,success/)
+  const csvPromise = page.waitForEvent('download')
+  await dialog(page).getByRole('button', { name: 'Download', exact: true }).click()
+  expect(await readFile(await (await csvPromise).path(), 'utf8')).toBe(csvText)
   await response(page).getByRole('button', { name: 'Download data' }).click()
   await page.getByRole('button', { name: 'Download response JSON' }).click()
+  const jsonText = await preview(page).textContent()
+  await expect(dialog(page).getByRole('button', { name: 'Download', exact: true })).toBeDisabled()
+  await dialog(page).getByLabel('I reviewed the full response body').check()
   const jsonPromise = page.waitForEvent('download')
   await dialog(page).getByRole('button', { name: 'Download', exact: true }).click()
-  expect(JSON.parse(await readFile(await (await jsonPromise).path(), 'utf8')).tags).toEqual(['a+b', 'edited value'])
+  expect(await readFile(await (await jsonPromise).path(), 'utf8')).toBe(jsonText)
+  expect(JSON.parse(jsonText).tags).toEqual(['a+b', 'edited value'])
 })
 
 test('POST validates and formats JSON, sends custom headers, and checks JSON equality', async ({ page }) => {
@@ -164,15 +198,16 @@ test('persists saved collections, omits bodies by default, and round-trips an ex
   await go(page, 'Collections')
   await page.getByRole('main').getByRole('button', { name: 'Actions for Portfolio' }).click()
   await page.getByRole('button', { name: 'Export collection', exact: true }).click()
+  await expect(preview(page)).not.toContainText('Saved Test')
   const downloadPromise = page.waitForEvent('download')
   await dialog(page).getByRole('button', { name: 'Export JSON' }).click()
   const contents = await readFile(await (await downloadPromise).path())
-  expect(JSON.parse(contents).collection.requests[0]).toMatchObject({ name: 'Saved Test', body: '' })
+  expect(JSON.parse(contents).collection.requests[0]).toMatchObject({ name: 'Request 1', body: '', url: '', headers: [], params: [] })
   await page.getByRole('button', { name: 'Import JSON' }).click()
   await dialog(page).getByLabel('Collection JSON file').setInputFiles({ name: 'test.json', mimeType: 'application/json', buffer: contents })
   await dialog(page).getByRole('button', { name: 'Validate File' }).click()
   await dialog(page).getByRole('button', { name: 'Import Collection' }).click()
-  await expect(page.getByRole('main').getByRole('heading', { name: 'Portfolio', exact: true })).toHaveCount(2)
+  await expect(page.getByRole('main').getByRole('heading', { name: 'Shared Collection', exact: true })).toBeVisible()
   const firstPortfolio = page.getByRole('main').locator('article').filter({ has: page.getByRole('heading', { name: 'Portfolio', exact: true }) }).first()
   await firstPortfolio.getByRole('button', { name: 'Actions for Saved Test' }).click()
   await page.getByRole('button', { name: 'Delete request', exact: true }).click()
@@ -196,10 +231,11 @@ test('records, reopens, deletes, and disables history', async ({ page }) => {
   await expect(response(page).getByText('200 OK', { exact: true })).toBeVisible()
   await go(page, 'History')
   const reopen = page.getByRole('button', { name: /^Reopen GET/ })
-  await expect(reopen).toContainText(base + '/users/1?visible=ok')
+  await expect(reopen).toContainText('Endpoint omitted')
+  await expect(page.getByRole('main')).not.toContainText(base)
   await expect(page.getByRole('main')).not.toContainText('temporary')
   await reopen.click()
-  await expect(urlField(page)).toHaveValue(base + '/users/1?visible=ok')
+  await expect(urlField(page)).toHaveValue('')
   await go(page, 'History')
   await page.getByRole('button', { name: 'Delete history entry' }).click()
   await expect(page.getByText('No request history')).toBeVisible()
@@ -208,11 +244,162 @@ test('records, reopens, deletes, and disables history', async ({ page }) => {
   await historySetting.uncheck()
   await expect(historySetting).not.toBeChecked()
   await go(page, 'Workspace')
+  await urlField(page).fill(base + '/users/1?visible=ok')
   await send(page)
   await expect(response(page).getByText('200 OK', { exact: true })).toBeVisible()
   await go(page, 'History')
   await expect(page.getByText('History recording is paused in Settings.')).toBeVisible()
   await expect(page.getByText('No request history')).toBeVisible()
+})
+
+test('blocks redirects before any request reaches a second local origin', async ({ page }) => {
+  await page.goto('/')
+  await sidebar(page).getByRole('button', { name: 'POST Create Post' }).click()
+  await urlField(page).fill(base + '/redirect-response')
+  await page.getByRole('tab', { name: /^Headers/ }).first().click()
+  await page.getByRole('button', { name: 'Add Header' }).click()
+  await page.getByRole('textbox', { name: 'Header key 1', exact: true }).fill('Authorization')
+  await page.getByRole('textbox', { name: 'Header value 1', exact: true }).fill('Bearer fixture')
+  await send(page)
+  await expect(response(page).getByText('Redirect blocked').first()).toBeVisible()
+  await expect(response(page).getByText(/browser may hide the destination/i)).toBeVisible()
+  expect(originalHits).toBe(1)
+  expect(redirectHits).toBe(0)
+})
+
+test('confirms non-loopback HTTP data before calling Fetch and supports cancellation', async ({ page }) => {
+  await page.addInitScript(() => {
+    const fetch = window.fetch.bind(window)
+    window.confirmationFetches = 0
+    window.fetch = (url, options) => {
+      if (new URL(url).hostname !== 'example.test') return fetch(url, options)
+      window.confirmationFetches += 1
+      return Promise.resolve(new Response('{"id":1}', {
+        status: 200, statusText: 'OK', headers: { 'content-type': 'application/json' },
+      }))
+    }
+  })
+  await page.goto('/')
+  await urlField(page).fill('http://example.test/fixture?filter=sample')
+  await send(page)
+  await expect(dialog(page)).toHaveAccessibleName('Send over HTTP?')
+  await expect(dialog(page)).toContainText('intercepted or modified')
+  expect(await page.evaluate(() => window.confirmationFetches)).toBe(0)
+  await dialog(page).getByRole('button', { name: 'Cancel' }).click()
+  expect(await page.evaluate(() => window.confirmationFetches)).toBe(0)
+  await send(page)
+  await dialog(page).getByRole('button', { name: 'Send over HTTP', exact: true }).click()
+  await expect(response(page).getByText('200 OK', { exact: true })).toBeVisible()
+  expect(await page.evaluate(() => window.confirmationFetches)).toBe(1)
+})
+
+test('limits a large streamed response, skips body assertions and disables body downloads', async ({ page }) => {
+  await page.goto('/')
+  await urlField(page).fill(base + '/large-response')
+  await send(page)
+  await expect(response(page).getByText('Response limit reached', { exact: true })).toBeVisible()
+  await expect(response(page).getByText('Skipped', { exact: true })).toBeVisible()
+  await expect(response(page).getByRole('button', { name: 'Copy response' })).toBeDisabled()
+  await response(page).getByRole('button', { name: 'Download data' }).click()
+  await expect(page.getByRole('button', { name: 'Download response JSON' })).toBeDisabled()
+  await expect(page.getByRole('button', { name: 'Download response text' })).toBeDisabled()
+})
+
+test('migrates version 1 history without losing collection or request summary data', async ({ page }) => {
+  await page.route('**/legacy-fixture', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Legacy fixture</title>' }))
+  await page.goto('/legacy-fixture')
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const request = indexedDB.open('apiforge', 1)
+    request.onupgradeneeded = () => request.result.createObjectStore('workspace')
+    request.onerror = () => reject(request.error)
+    request.onsuccess = () => {
+      const transaction = request.result.transaction('workspace', 'readwrite')
+      transaction.objectStore('workspace').put({
+        settings: { historyEnabled: true, timeout: 15 },
+        collections: [{ id: 'legacy', name: 'Legacy Collection', requests: [] }],
+        history: [{ id: 'old', method: 'GET', url: 'https://example.test/old?filter=fixture', outcome: 'success', status: 200, duration: 22, timestamp: '2026-12-01T00:00:00.000Z' }],
+      }, 'state')
+      transaction.onabort = () => reject(transaction.error)
+      transaction.oncomplete = () => { request.result.close(); resolve() }
+    }
+  }))
+  await page.goto('/#history')
+  await expect(sidebar(page).getByRole('button', { name: 'Legacy Collection (0)' })).toBeVisible()
+  const reopen = page.getByRole('button', { name: 'Reopen GET request' })
+  await expect(reopen).toContainText('Endpoint omitted')
+  await expect(page.getByRole('main')).toContainText('22 ms')
+  await expect(page.getByRole('main')).not.toContainText('example.test')
+  await reopen.click()
+  await expect(urlField(page)).toHaveValue('')
+  await go(page, 'Settings')
+  await page.getByRole('checkbox', { name: /Keep full endpoints/ }).check()
+  await go(page, 'Workspace')
+  await urlField(page).fill(base + '/users/1?filter=fixture')
+  await send(page)
+  await expect(response(page).getByText('200 OK', { exact: true })).toBeVisible()
+  await go(page, 'History')
+  await expect(page.getByRole('main')).toContainText(base + '/users/1?filter=fixture')
+})
+
+test('previews sharing and collection exports, cancelling without writing or downloading', async ({ page }) => {
+  let downloads = 0
+  page.on('download', () => { downloads += 1 })
+  await page.addInitScript(() => {
+    window.copiedFixture = null
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copiedFixture = text } } })
+  })
+  await page.goto('/')
+  await urlField(page).fill('https://example.test/fixture?filter=demo')
+  await page.getByRole('button', { name: 'Share', exact: true }).click()
+  const sharePreview = dialog(page).locator('[aria-label="Share preview"]')
+  await expect(sharePreview).toHaveText('https://example.test/')
+  await dialog(page).getByLabel('Include the path and query values').check()
+  await expect(sharePreview).toHaveText('https://example.test/fixture?filter=demo')
+  await dialog(page).getByRole('button', { name: 'Close', exact: true }).click()
+  expect(await page.evaluate(() => window.copiedFixture)).toBeNull()
+  await page.getByRole('button', { name: 'Share', exact: true }).click()
+  await dialog(page).getByRole('button', { name: 'Copy', exact: true }).click()
+  expect(await page.evaluate(() => window.copiedFixture)).toBe('https://example.test/')
+  await dialog(page).getByRole('button', { name: 'Close', exact: true }).click()
+
+  await go(page, 'Collections')
+  const openExport = async () => {
+    await page.getByRole('main').getByRole('button', { name: 'Actions for Sample APIs' }).click()
+    await page.getByRole('button', { name: 'Export collection', exact: true }).click()
+  }
+  await openExport()
+  await expect(preview(page)).not.toContainText('jsonplaceholder')
+  await expect(preview(page)).not.toContainText('sample post')
+  await dialog(page).getByLabel('Include saved URLs, headers, bodies, and free text').check()
+  await expect(preview(page)).toContainText('jsonplaceholder')
+  await expect(preview(page)).toContainText('sample post')
+  await dialog(page).getByRole('button', { name: 'Cancel', exact: true }).click()
+  expect(downloads).toBe(0)
+  await openExport()
+  const optIn = dialog(page).getByLabel('Include saved URLs, headers, bodies, and free text')
+  await expect(optIn).not.toBeChecked()
+  await optIn.check()
+  const exactJson = await preview(page).textContent()
+  const completed = page.waitForEvent('download')
+  await dialog(page).getByRole('button', { name: 'Export JSON' }).click()
+  expect(await readFile(await (await completed).path(), 'utf8')).toBe(exactJson)
+})
+
+test('serves production security headers with styled CodeMirror and working API connections', async ({ page }) => {
+  const violations = []
+  page.on('console', message => { if (message.text().includes('Content Security Policy')) violations.push(message.text()) })
+  const document = await page.goto('/')
+  const headers = document.headers()
+  expect(headers['content-security-policy']).toContain("script-src 'self'")
+  expect(headers['content-security-policy']).toContain("frame-ancestors 'none'")
+  expect(headers['x-content-type-options']).toBe('nosniff')
+  expect(headers['referrer-policy']).toBe('no-referrer')
+  expect(headers['permissions-policy']).toBe('camera=(), microphone=(), geolocation=()')
+  await expect(page.locator('.cm-editor')).toHaveCSS('font-size', '13px')
+  await urlField(page).fill(base + '/users/1')
+  await send(page)
+  await expect(response(page).getByText('200 OK', { exact: true })).toBeVisible()
+  expect(violations).toEqual([])
 })
 
 test('supports keyboard navigation, lessons, and direct static hash navigation', async ({ page }) => {
